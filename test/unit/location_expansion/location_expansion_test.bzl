@@ -1,5 +1,6 @@
 """Unittest to verify location expansion in rustc flags"""
 
+load("@bazel_features//:features.bzl", "bazel_features")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_testing//lib:analysis_test.bzl", "analysis_test", "test_suite")
 load("//cargo:defs.bzl", "cargo_build_script")
@@ -65,6 +66,18 @@ def _location_expansion_doc_test_env_test_impl(env, target):
             "MY_DATA": expected,
         })
 
+def _location_expansion_path_mapping_test_impl(env, target):
+    action = env.expect.that_target(target).action_named("Rustc").actual
+
+    # Starlark cannot read the execution requirements of an action. Under
+    # `--experimental_output_paths=strip`, `action.argv` expands `Args` with
+    # the action's path mapper, so the action advertises
+    # `supports-path-mapping` exactly when its `File`s are under `bazel-out/cfg`.
+    mapped = any(["bazel-out/cfg/" in arg for arg in action.argv])
+    env.expect.where(
+        detail = "Path mapped argv: {}".format(action.argv),
+    ).that_bool(mapped).equals(env.ctx.attr.path_mapped and env.ctx.attr.strip)
+
 def _define_test_targets():
     for suffix in ("execpath", "execpaths", "location", "locations"):
         write_file(
@@ -108,6 +121,26 @@ def _define_test_targets():
         compile_data = [
             ":flag_generator_execpaths",
         ],
+    )
+
+    # Location expansion to a source file, whose path is the same in every
+    # configuration, in both `rustc_flags` and `rustc_env`. The flag file sets
+    # `test_flag` and `include_bytes!` reads the env path, so the crate only
+    # builds if both paths resolve in the sandbox.
+    rust_library(
+        name = "mylibrary_source",
+        srcs = ["mylibrary_source.rs"],
+        edition = "2018",
+        rustc_flags = ["@$(execpath source_flags.txt)"],
+        rustc_env = {
+            "MY_SOURCE": "$(execpath source_flags.txt)",
+        },
+        compile_data = ["source_flags.txt"],
+    )
+
+    native.config_setting(
+        name = "strip_output_paths",
+        values = {"experimental_output_paths": "strip"},
     )
 
     # Same shape as `mylibrary_env` but built through `rust_test`, which
@@ -173,6 +206,41 @@ def _location_expansion_doc_test_env_test(name):
         target = ":mylibrary_env_doc_test",
     )
 
+# Without `--experimental_output_paths=strip` nothing is path mapped and the
+# tests could not tell which actions support it. Where analysis tests can set
+# the flag they do, so every build checks it.
+_FORCE_STRIP = bazel_features.rules.analysis_tests_can_transition_on_experimental_incompatible_flags
+
+def _location_expansion_path_mapping_test(name, target, path_mapped):
+    analysis_test(
+        name = name,
+        impl = _location_expansion_path_mapping_test_impl,
+        target = target,
+        attrs = {
+            "path_mapped": attr.bool(mandatory = True),
+            "strip": attr.bool(mandatory = True),
+        },
+        attr_values = {
+            "path_mapped": path_mapped,
+            "strip": True if _FORCE_STRIP else select({
+                ":strip_output_paths": True,
+                "//conditions:default": False,
+            }),
+        },
+        config_settings = {
+            "//command_line_option:experimental_output_paths": "strip",
+        } if _FORCE_STRIP else {},
+    )
+
+def _location_expansion_source_path_mapping_test(name):
+    _location_expansion_path_mapping_test(name, ":mylibrary_source", path_mapped = True)
+
+def _location_expansion_rustc_flags_path_mapping_test(name):
+    _location_expansion_path_mapping_test(name, ":mylibrary", path_mapped = False)
+
+def _location_expansion_rustc_env_path_mapping_test(name):
+    _location_expansion_path_mapping_test(name, ":mylibrary_env", path_mapped = False)
+
 def location_expansion_test_suite(name):
     """Entry-point macro called from the BUILD file.
 
@@ -188,5 +256,8 @@ def location_expansion_test_suite(name):
             _location_expansion_rustc_env_test,
             _location_expansion_build_script_env_test,
             _location_expansion_doc_test_env_test,
+            _location_expansion_source_path_mapping_test,
+            _location_expansion_rustc_flags_path_mapping_test,
+            _location_expansion_rustc_env_path_mapping_test,
         ],
     )
